@@ -176,6 +176,12 @@ pub struct SharedState {
     zero_content_line: Vec<u8>,
 
     // ---- Timing ----
+    /// Set by the generator with each frame: more frames will follow.
+    more_frames: AtomicBool,
+    /// Times vsync ran out of frames while updates were still in flight
+    /// (the generator was late). Each one pauses every waveform for at
+    /// least a frame.
+    pub underruns: AtomicU64,
     epoch: Instant,
     /// `pan_done_ns[phase % PAN_LOG]`: when the pan ioctl for that pan
     /// phase returned (ns since `epoch`), tagged with the phase so a
@@ -215,6 +221,8 @@ impl SharedState {
             vsync_lock: Mutex::new(()),
             dirty_columns:   UnsafeStorage::new(dirty_len),
             zero_content_line,
+            more_frames: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
             epoch: Instant::now(),
             pan_done: (0..PAN_LOG).map(|_| (AtomicI32::new(-1), AtomicU64::new(0))).collect(),
             traces: Mutex::new(VecDeque::new()),
@@ -403,6 +411,7 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         };
         let done = comp.render_frame(slot, dirty_row, slot_pan_phase);
 
+        state.more_frames.store(comp.has_active(), Ordering::SeqCst);
         state.last_pan_phase.store(slot_pan_phase + 1, Ordering::SeqCst);
         state.notify_vsync();
         state.record_done(done);
@@ -464,6 +473,16 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
             }
 
             state.notify_generator();
+        }
+
+        // Out of frames. If the generator still has phases to emit it
+        // was too slow for the panel: count it.
+        if state.more_frames.load(Ordering::SeqCst)
+            && state.current_pan_phase.load(Ordering::SeqCst)
+               == state.last_pan_phase.load(Ordering::SeqCst)
+            && state.previous_pan_phase.load(Ordering::SeqCst) >= 0
+        {
+            state.underruns.fetch_add(1, Ordering::Relaxed);
         }
 
         // Pan to idle slot if not blanked.

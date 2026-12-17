@@ -3,6 +3,8 @@
 //! a single ergonomic [`Swtcon`] type.
 
 use core::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,7 +118,33 @@ pub struct Swtcon {
     runtime: Runtime,
     waveforms: Arc<WaveformPack>,
     current_temp: AtomicI32,
+    temp: Mutex<TempState>,
 }
+
+struct TempState {
+    info: Temperature,
+    read_at: Instant,
+}
+
+/// What the panel temperature sensor said, and which waveform
+/// temperature range is in use because of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Temperature {
+    /// Raw reading taken before the panel was powered at `open`. Kept
+    /// for diagnostics only: the sensor sits in the panel's power chip
+    /// and is not trusted while that is off.
+    pub unpowered_c: Option<i32>,
+    /// Latest raw reading taken with the panel powered.
+    pub powered_c: Option<i32>,
+    /// Index into the waveform temperature ranges currently in use.
+    pub temp_idx: usize,
+}
+
+/// How often the temperature is re-read while the panel is powered.
+const TEMP_REFRESH: Duration = Duration::from_secs(30);
+
+/// The stock UI subtracts this from the raw sensor value.
+const TEMP_OFFSET_C: i32 = 2;
 
 impl Swtcon {
     /// Open the framebuffer, parse the WBF, run the INIT clear, and
@@ -138,12 +166,30 @@ impl Swtcon {
         let wbf = Wbf::parse(&wbf_bytes)?;
         let waveforms = Arc::new(WaveformPack::from_wbf(&wbf, &standard_xochitl_modes())?);
 
-        let temp_idx = pick_temp_idx(&waveforms.temp_ranges);
+        // Read the temperature the way the stock UI primes the display:
+        // power the panel on (parked on the idle slot, which drives
+        // nothing), read, power it off again. On a real device one run
+        // that read with the panel off chose a waveform over three
+        // times longer than the next two runs; the off-state reading is
+        // the suspect, so it is only reported, not used.
+        let unpowered_c = read_pmic_temperature();
+        fb.unblank(PAN_BUFFERS_COUNT as u32)?;
+        let powered_c = read_pmic_temperature();
+        fb.blank()?;
+        let temp_idx = temp_idx_for(powered_c, &waveforms.temp_ranges);
+        log::info!("swtcon: temperature unpowered={unpowered_c:?} powered={powered_c:?} -> idx {temp_idx}");
         run_init_clear(&fb, &waveforms.init[temp_idx])?;
 
         let runtime = Runtime::with_options(fb as Arc<dyn FbStorage>, opts);
 
-        Ok(Self { runtime, waveforms, current_temp: AtomicI32::new(temp_idx as i32) })
+        Ok(Self {
+            runtime, waveforms,
+            current_temp: AtomicI32::new(temp_idx as i32),
+            temp: Mutex::new(TempState {
+                info: Temperature { unpowered_c, powered_c, temp_idx },
+                read_at: Instant::now(),
+            }),
+        })
     }
 
     /// Submit a panel update. Async — returns once the msg is enqueued.
@@ -179,6 +225,7 @@ impl Swtcon {
             return Err(Error::BufferSize { expected, got: image.len() });
         }
 
+        self.refresh_temperature();
         let temp = self.current_temp.load(Ordering::SeqCst) as usize;
         let mode_idx = mode.pack_index();
         let mode_wf = self.waveforms.modes.get(mode_idx)
@@ -207,6 +254,29 @@ impl Swtcon {
     /// Number of updates submitted but not yet fully encoded.
     pub fn pending(&self) -> usize { self.runtime.state.pending_count() }
 
+    /// Sensor readings and the waveform temperature range in use.
+    pub fn temperature(&self) -> Temperature { self.temp.lock().unwrap().info }
+
+    /// Times the panel ran out of frames mid-update (generator too
+    /// slow). Should stay 0.
+    pub fn underruns(&self) -> u64 { self.runtime.state.underruns.load(Ordering::Relaxed) }
+
+    /// Re-read the temperature if the last reading is old and the panel
+    /// is powered (readings with the panel off are not trusted).
+    fn refresh_temperature(&self) {
+        let mut t = self.temp.lock().unwrap();
+        if t.read_at.elapsed() < TEMP_REFRESH || self.runtime.state.is_blanked.load(Ordering::SeqCst) {
+            return;
+        }
+        t.read_at = Instant::now();
+        if let Some(c) = read_pmic_temperature() {
+            let idx = temp_idx_for(Some(c), &self.waveforms.temp_ranges);
+            t.info.powered_c = Some(c);
+            t.info.temp_idx = idx;
+            self.current_temp.store(idx as i32, Ordering::SeqCst);
+        }
+    }
+
     /// Frames the generator may queue ahead of the panel (1..=12).
     /// Lower = lower latency for the next update.
     pub fn set_max_ring_gap(&self, gap: i32) { self.runtime.state.set_max_ring_gap(gap) }
@@ -224,31 +294,24 @@ impl Swtcon {
 // Internal helpers
 // ---------------------------------------------------------------------
 
-/// Pick a temperature index for the WBF waveform tables, based on the
-/// SY7636A PMIC sensor reading. Falls back to index 7 (~24 °C, room
-/// temp) if the sensor isn't present or can't be read.
-fn pick_temp_idx(temp_ranges: &[(u8, u8)]) -> usize {
+/// Pick the waveform temperature range for a raw sensor reading.
+/// Falls back to index 7 (~24 °C, room temp) without a reading.
+fn temp_idx_for(raw_c: Option<i32>, temp_ranges: &[(u8, u8)]) -> usize {
     const FALLBACK: usize = 7;
-    let temp_c = match read_pmic_temperature() {
-        Some(t) => t,
-        None => {
-            log::warn!("swtcon: SY7636A temp sensor not found; using idx {FALLBACK}");
-            return FALLBACK.min(temp_ranges.len().saturating_sub(1));
-        }
+    let last = temp_ranges.len().saturating_sub(1);
+    let Some(raw) = raw_c else {
+        log::warn!("swtcon: SY7636A temp sensor not readable; using idx {FALLBACK}");
+        return FALLBACK.min(last);
     };
-    // Each range is (lo, hi); the WBF convention is "lo inclusive, hi
-    // exclusive" except the last which extends to 100. Pick the first
-    // range whose hi exceeds our reading.
-    for (i, (lo, hi)) in temp_ranges.iter().enumerate() {
-        if temp_c < *hi as i32 || i == temp_ranges.len() - 1 {
-            log::info!(
-                "swtcon: SY7636A reads {}°C → temp_idx={i} (range {}..{})",
-                temp_c, lo, hi,
-            );
+    let temp_c = raw - TEMP_OFFSET_C;
+    // Each range is (lo, hi), lo inclusive, hi exclusive; the last one
+    // extends upward. Pick the first range whose hi exceeds the reading.
+    for (i, (_, hi)) in temp_ranges.iter().enumerate() {
+        if temp_c < *hi as i32 || i == last {
             return i;
         }
     }
-    FALLBACK.min(temp_ranges.len().saturating_sub(1))
+    FALLBACK.min(last)
 }
 
 /// Walk `/sys/class/hwmon/*` looking for a device named
@@ -372,5 +435,22 @@ fn build_msg_buffer(image: &[u16], r: Rect) -> (PanelRect, Vec<u8>, u16) {
 }
 
 /// Silence dead-code warning when constants are only conditionally used.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_idx_applies_offset_and_range_edges() {
+        let r = [(0u8, 5u8), (5, 10), (10, 20), (20, 30), (30, 50)];
+        assert_eq!(temp_idx_for(Some(2), &r), 0);   // 0 °C
+        assert_eq!(temp_idx_for(Some(6), &r), 0);   // 4 °C
+        assert_eq!(temp_idx_for(Some(7), &r), 1);   // 5 °C: hi is exclusive
+        assert_eq!(temp_idx_for(Some(26), &r), 3);  // 24 °C
+        assert_eq!(temp_idx_for(Some(90), &r), 4);  // above the table
+        assert_eq!(temp_idx_for(Some(-9), &r), 0);  // below the table
+        assert_eq!(temp_idx_for(None, &r), 4);      // fallback clamped
+    }
+}
+
 #[allow(dead_code)]
 const _UNUSED: (usize, usize, usize) = (PAN_BUFFER_SIZE, PAN_BUFFERS_COUNT, PAN_LINE_SIZE);

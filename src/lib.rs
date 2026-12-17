@@ -32,4 +32,4 @@ pub mod wbf;
 
 // Re-export the public API at the crate root for convenience.
 pub use crate::runtime::{Options, UpdateTiming};
-pub use crate::swtcon::{Error, Mode, Rect, Swtcon};
+pub use crate::swtcon::{Error, Mode, Rect, Swtcon, Temperature};

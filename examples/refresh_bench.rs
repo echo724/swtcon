@@ -49,24 +49,25 @@ fn single(name: &str, sw: &Swtcon, white: &[u16], image: &[u16], mode: Mode, rec
     let mut wall = Duration::ZERO;
     for _ in 0..n {
         let _ = sw.update(white, Rect::full(), Mode::Gc16);
-        let _ = sw.flush(Duration::from_secs(10));
+        let _ = sw.flush(Duration::from_secs(60));
         let _ = sw.take_timings();
         sleep(Duration::from_millis(200)); // let the panel go idle
 
         let t0 = Instant::now();
         let _ = sw.update(image, rect, mode);
-        let _ = sw.flush(Duration::from_secs(10));
+        let _ = sw.flush(Duration::from_secs(60));
         wall += t0.elapsed();
         all.extend(sw.take_timings());
     }
     summarize(name, &all, wall / n as u32);
+    println!("    underruns so far: {}", sw.underruns());
 }
 
 /// A diagonal "pen stroke": one 16x16 black dab every `interval`, each
 /// overlapping the previous one, like consecutive stroke segments.
 fn pen(name: &str, sw: &Swtcon, white: &[u16], interval: Duration) {
     let _ = sw.update(white, Rect::full(), Mode::Gc16);
-    let _ = sw.flush(Duration::from_secs(10));
+    let _ = sw.flush(Duration::from_secs(60));
     let _ = sw.take_timings();
     sleep(Duration::from_millis(200));
 
@@ -83,8 +84,9 @@ fn pen(name: &str, sw: &Swtcon, white: &[u16], interval: Duration) {
         let _ = sw.update(&image, r, Mode::Du);
         sleep(interval);
     }
-    let _ = sw.flush(Duration::from_secs(20));
+    let _ = sw.flush(Duration::from_secs(60));
     summarize(name, &sw.take_timings(), t0.elapsed());
+    println!("    underruns so far: {}", sw.underruns());
 }
 
 fn main() {
@@ -104,6 +106,7 @@ fn main() {
     let t0 = Instant::now();
     let sw = Swtcon::open_with(Path::new("/dev/fb0"), &path, opts).expect("open swtcon");
     println!("open (wbf parse + INIT clear): {:.1} ms", ms(t0.elapsed()));
+    println!("temperature: {:?}", sw.temperature());
 
     let white = vec![0xFFFFu16; W * H];
     let mut spotted = white.clone();
@@ -128,6 +131,7 @@ fn main() {
     pen("pen every 5 ms ", &sw, &white, Duration::from_millis(5));
 
     let _ = sw.update(&white, Rect::full(), Mode::Gc16);
-    let _ = sw.flush(Duration::from_secs(10));
+    let _ = sw.flush(Duration::from_secs(60));
+    println!("temperature at end: {:?}", sw.temperature());
     println!("done");
 }

@@ -37,7 +37,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::constants::{PAN_LINE_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
-use crate::strip_encoder::{build_phase_cmd_lut, encode_strip};
+use crate::strip_encoder::build_phase_cmd_lut;
 use crate::waveform::PhaseTable;
 
 /// `busy` value for a pixel no item is driving.
@@ -130,6 +130,67 @@ fn lane_mask(lane: usize) -> u16 {
     0b11 << ((7 - lane) * 2)
 }
 
+/// Frames with at least this many strips in flight are encoded on two
+/// threads. Below it the thread hand-off costs more than it saves.
+const PARALLEL_STRIPS: usize = 16 * 1024;
+
+/// 8 pixels -> one 16-bit cell from their lookup indices.
+#[inline]
+fn encode_pairs(idx: &[u8; 8], lut: &[u8; 256]) -> u16 {
+    // Flat areas (all 8 pixels making the same transition) are the bulk
+    // of large updates: one lookup, replicated to every lane.
+    if u64::from_ne_bytes(*idx) == (idx[0] as u64).wrapping_mul(0x0101_0101_0101_0101) {
+        return (lut[idx[0] as usize] as u16) * 0x5555;
+    }
+    ((lut[idx[0] as usize] as u16) << 14)
+        | ((lut[idx[1] as usize] as u16) << 12)
+        | ((lut[idx[2] as usize] as u16) << 10)
+        | ((lut[idx[3] as usize] as u16) << 8)
+        | ((lut[idx[4] as usize] as u16) << 6)
+        | ((lut[idx[5] as usize] as u16) << 4)
+        | ((lut[idx[6] as usize] as u16) << 2)
+        | (lut[idx[7] as usize] as u16)
+}
+
+/// Encode the current phase of `items` for panel columns `lo..hi`.
+/// `slot` starts at the slot's first line when `lo == 0`, else at the
+/// line of column `lo`; `dirty` starts at column `lo`.
+fn render_cols(items: &[Active], luts: &[[u8; 256]], slot: &mut [u8], dirty: &mut [u8],
+               lo: usize, hi: usize) {
+    let slot_base = if lo == 0 { 0 } else { (4 + lo) * PAN_LINE_SIZE };
+    for (item, lut) in items.iter().zip(luts) {
+        let m = &item.msg;
+        let width = m.width as usize;
+        let row0 = m.rect.row_min as usize;
+        let c_lo = (m.rect.col_min as usize).max(lo);
+        let c_hi = (m.rect.col_max as usize + 1).min(hi);
+        let cell0 = (26 + (row0 >> 3)) * 4;
+
+        for col in c_lo..c_hi {
+            let c = col - m.rect.col_min as usize;
+            let masks = &item.strip_mask[c * item.strips..(c + 1) * item.strips];
+            let pairs = &m.buffer[c * width..(c + 1) * width];
+            let line = (4 + col) * PAN_LINE_SIZE - slot_base + cell0;
+            // Low 16 bits of each u32 cell (little-endian); the high 16
+            // are static panel control flags.
+            let cells = &mut slot[line..line + item.strips * 4];
+            let mut any = false;
+            for ((&mask, idx), cell) in masks.iter()
+                .zip(pairs.chunks_exact(8))
+                .zip(cells.chunks_exact_mut(4))
+            {
+                if mask == 0 { continue; }
+                any = true;
+                let idx: &[u8; 8] = idx.try_into().unwrap();
+                let packed = encode_pairs(idx, lut) & mask;
+                cell[0] |= packed as u8;
+                cell[1] |= (packed >> 8) as u8;
+            }
+            if any { dirty[col - lo] = 1; }
+        }
+    }
+}
+
 impl Default for Compositor {
     fn default() -> Self { Self::new() }
 }
@@ -210,7 +271,8 @@ impl Compositor {
     }
 
     /// Take ownership of the pixels this update changes.
-    fn claim(&mut self, q: Queued, now_ns: u64) -> Active {
+    fn claim(&mut self, mut q: Queued, now_ns: u64) -> Active {
+        let mut pair = core::mem::take(&mut q.msg.buffer);
         let m = &q.msg;
         let width = m.width as usize;
         let strips = width / 8;
@@ -223,16 +285,24 @@ impl Compositor {
             let col = m.rect.col_min as usize + c;
             let base = px(col, row0);
             for i in 0..width {
-                let t = m.buffer[c * width + i] & 0xF;
+                let t = pair[c * width + i] & 0xF;
                 let p = base + i;
-                if self.busy[p] == IDLE && (self.resting[p] & 0xF) != t {
+                let r = self.resting[p] & 0xF;
+                if self.busy[p] == IDLE && r != t {
                     self.busy[p] = t;
                     strip_mask[c * strips + (i >> 3)] |= lane_mask(i & 7);
                     changed += 1;
+                    // From here on the buffer holds the waveform lookup
+                    // index `(src << 4) | tgt` for owned pixels: the
+                    // source level cannot change while we own the pixel,
+                    // so the per-frame loop needs one load per pixel.
+                    pair[c * width + i] = (r << 4) | t;
                 }
             }
         }
+        q.msg.buffer = pair;
 
+        let m = &q.msg;
         let mut total = m.waveform.phase_count;
         if let Some(limit) = m.phase_limit {
             total = total.min(limit);
@@ -284,44 +354,33 @@ impl Compositor {
     /// that just emitted their last phase.
     ///
     /// Items own disjoint pixels, so their 2-bit commands are OR-ed into
-    /// shared cells without interfering.
+    /// shared cells without interfering. Big frames are split by panel
+    /// column across two threads (the rM2 has two cores); columns map to
+    /// disjoint lines of the slot.
     pub fn render_frame(&mut self, slot: &mut [u8], dirty_row: &mut [u8], slot_phase: i32) -> Vec<Done> {
-        let resting = &self.resting;
+        let luts: Vec<[u8; 256]> = self.active.iter().map(|item| {
+            let pt = &item.msg.waveform;
+            let table: &[u16; 256] = pt.phase_byte_slice((item.phase >> 3) as usize)
+                .try_into().unwrap();
+            build_phase_cmd_lut(table, item.phase & 7)
+        }).collect();
+
+        let work: usize = self.active.iter().map(|it| it.strip_mask.len()).sum();
+        let items = &self.active[..];
+        if work >= PARALLEL_STRIPS {
+            let mid = SCREEN_WIDTH / 2;
+            let (slot_a, slot_b) = slot.split_at_mut((4 + mid) * PAN_LINE_SIZE);
+            let (dirty_a, dirty_b) = dirty_row.split_at_mut(mid);
+            let luts = &luts[..];
+            std::thread::scope(|sc| {
+                sc.spawn(move || render_cols(items, luts, slot_b, dirty_b, mid, SCREEN_WIDTH));
+                render_cols(items, luts, slot_a, dirty_a, 0, mid);
+            });
+        } else {
+            render_cols(items, &luts, slot, dirty_row, 0, SCREEN_WIDTH);
+        }
+
         for item in self.active.iter_mut() {
-            let m = &item.msg;
-            let pt = &m.waveform;
-            let phase_byte = (item.phase >> 3) as usize;
-            let phase_lane = item.phase & 7;
-            let table: &[u16; 256] = pt.phase_byte_slice(phase_byte).try_into().unwrap();
-            let cmd_lut = build_phase_cmd_lut(table, phase_lane);
-
-            let width = m.width as usize;
-            let row0 = m.rect.row_min as usize;
-            let cols = (m.rect.col_max - m.rect.col_min) as usize + 1;
-
-            for c in 0..cols {
-                let masks = &item.strip_mask[c * item.strips..(c + 1) * item.strips];
-                if masks.iter().all(|&x| x == 0) { continue; }
-                let col = m.rect.col_min as usize + c;
-                let line = (4 + col) * PAN_LINE_SIZE;
-                let src_col = &resting[px(col, row0)..px(col, row0) + width];
-                let tgt_col = &m.buffer[c * width..(c + 1) * width];
-
-                for (s, &mask) in masks.iter().enumerate() {
-                    if mask == 0 { continue; }
-                    let src8: &[u8; 8] = (&src_col[s * 8..s * 8 + 8]).try_into().unwrap();
-                    let tgt8: &[u8; 8] = (&tgt_col[s * 8..s * 8 + 8]).try_into().unwrap();
-                    let packed = encode_strip(src8, tgt8, &cmd_lut) & mask;
-                    if packed == 0 { continue; }
-                    // Low 16 bits of the u32 cell (little-endian); the
-                    // high 16 are static panel control flags.
-                    let cell = line + (26 + ((row0 + s * 8) >> 3)) * 4;
-                    slot[cell] |= packed as u8;
-                    slot[cell + 1] |= (packed >> 8) as u8;
-                }
-                dirty_row[col] = 1;
-            }
-
             if item.first_phase.is_none() { item.first_phase = Some(slot_phase); }
             item.phase += 1;
         }
@@ -554,5 +613,70 @@ mod tests {
         let (frames, _) = run(&mut c);
         assert_eq!(frames, 10);
         assert_eq!(c.resting_at(100, 0), 0);
+    }
+
+    /// Deterministic noise in 0..16.
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed;
+        (0..n).map(|_| { x = x.wrapping_mul(1664525).wrapping_add(1013904223); ((x >> 24) & 0xF) as u8 }).collect()
+    }
+
+    #[test]
+    fn mixed_gray_strip_matches_scalar_reference() {
+        let mut c = Compositor::new();
+        let tgt = noise(8, 7);
+        let m = UpdateMsg {
+            rect: PanelRect { row_min: 8, row_max: 15, col_min: 300, col_max: 300 },
+            buffer: tgt.clone(), width: 8, waveform: table(6), phase_limit: None,
+        };
+        let wf = m.waveform.clone();
+        c.enqueue(q(1, m));
+        c.admit_pending(0);
+        let mut slot = alloc::vec![0u8; SLOT];
+        let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
+        for phase in 0..6u32 {
+            slot.fill(0);
+            c.render_frame(&mut slot, &mut dirty, phase as i32);
+            let t: &[u16; 256] = wf.phase_byte_slice(0).try_into().unwrap();
+            let lut = build_phase_cmd_lut(t, phase);
+            // Reference: scalar encoder, with lanes already at target
+            // (white, 15) forced to "no drive".
+            let tgt8: [u8; 8] = tgt.clone().try_into().unwrap();
+            let mut want = encode_strip_scalar(&[15; 8], &tgt8, &lut);
+            for lane in 0..8 { if tgt8[lane] == 15 { want &= !lane_mask(lane); } }
+            assert_eq!(cell(&slot, 300, 8), want, "phase {phase}");
+        }
+        for lane in 0..8 { assert_eq!(c.resting_at(300, 8 + lane), tgt[lane]); }
+    }
+
+    #[test]
+    fn full_screen_two_thread_path_matches_single_thread() {
+        let n = SCREEN_WIDTH * SCREEN_HEIGHT;
+        let full = PanelRect { row_min: 0, row_max: SCREEN_HEIGHT as u16 - 1,
+                               col_min: 0, col_max: SCREEN_WIDTH as u16 - 1 };
+        let mk = || UpdateMsg { rect: full, buffer: noise(n, 99), width: SCREEN_HEIGHT as u16,
+                                waveform: table(4), phase_limit: None };
+        let mut c = Compositor::new();
+        c.enqueue(q(1, mk()));
+        c.admit_pending(0);
+        assert!(c.active[0].strip_mask.len() >= PARALLEL_STRIPS);
+
+        let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
+        for phase in 0..4u32 {
+            // Single-thread reference of this phase, before it advances.
+            let mut want = alloc::vec![0u8; SLOT];
+            let mut want_dirty = alloc::vec![0u8; SCREEN_WIDTH];
+            let t: &[u16; 256] = c.active[0].msg.waveform.phase_byte_slice(0).try_into().unwrap();
+            let lut = [build_phase_cmd_lut(t, phase)];
+            render_cols(&c.active, &lut, &mut want, &mut want_dirty, 0, SCREEN_WIDTH);
+
+            let mut slot = alloc::vec![0u8; SLOT];
+            dirty.fill(0);
+            c.render_frame(&mut slot, &mut dirty, phase as i32);
+            assert!(slot == want, "phase {phase}: two-thread output differs");
+            assert_eq!(dirty, want_dirty);
+            assert!(slot.iter().any(|&b| b != 0));
+        }
+        assert!(!c.has_active());
     }
 }
