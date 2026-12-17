@@ -36,9 +36,17 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::constants::{PAN_LINE_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::constants::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::strip_encoder::build_phase_cmd_lut;
 use crate::waveform::PhaseTable;
+
+/// 16-bit cells per panel column in a [`Compositor::render_frame`]
+/// output frame (8 panel rows per cell).
+pub const FRAME_STRIPS: usize = SCREEN_HEIGHT / 8;
+
+/// Length of the frame buffer `render_frame` fills: one 16-bit drive
+/// word per (column, strip), `frame[col * FRAME_STRIPS + strip]`.
+pub const FRAME_CELLS: usize = SCREEN_WIDTH * FRAME_STRIPS;
 
 /// `busy` value for a pixel no item is driving.
 pub const IDLE: u8 = 0xFF;
@@ -153,38 +161,28 @@ fn encode_pairs(idx: &[u8; 8], lut: &[u8; 256]) -> u16 {
 }
 
 /// Encode the current phase of `items` for panel columns `lo..hi`.
-/// `slot` starts at the slot's first line when `lo == 0`, else at the
-/// line of column `lo`; `dirty` starts at column `lo`.
-fn render_cols(items: &[Active], luts: &[[u8; 256]], slot: &mut [u8], dirty: &mut [u8],
+/// `frame` and `dirty` both start at column `lo`.
+fn render_cols(items: &[Active], luts: &[[u8; 256]], frame: &mut [u16], dirty: &mut [u8],
                lo: usize, hi: usize) {
-    let slot_base = if lo == 0 { 0 } else { (4 + lo) * PAN_LINE_SIZE };
     for (item, lut) in items.iter().zip(luts) {
         let m = &item.msg;
         let width = m.width as usize;
-        let row0 = m.rect.row_min as usize;
+        let strip0 = m.rect.row_min as usize >> 3;
         let c_lo = (m.rect.col_min as usize).max(lo);
         let c_hi = (m.rect.col_max as usize + 1).min(hi);
-        let cell0 = (26 + (row0 >> 3)) * 4;
 
         for col in c_lo..c_hi {
             let c = col - m.rect.col_min as usize;
             let masks = &item.strip_mask[c * item.strips..(c + 1) * item.strips];
             let pairs = &m.buffer[c * width..(c + 1) * width];
-            let line = (4 + col) * PAN_LINE_SIZE - slot_base + cell0;
-            // Low 16 bits of each u32 cell (little-endian); the high 16
-            // are static panel control flags.
-            let cells = &mut slot[line..line + item.strips * 4];
+            let at = (col - lo) * FRAME_STRIPS + strip0;
+            let cells = &mut frame[at..at + item.strips];
             let mut any = false;
-            for ((&mask, idx), cell) in masks.iter()
-                .zip(pairs.chunks_exact(8))
-                .zip(cells.chunks_exact_mut(4))
-            {
+            for ((&mask, idx), cell) in masks.iter().zip(pairs.chunks_exact(8)).zip(cells) {
                 if mask == 0 { continue; }
                 any = true;
                 let idx: &[u8; 8] = idx.try_into().unwrap();
-                let packed = encode_pairs(idx, lut) & mask;
-                cell[0] |= packed as u8;
-                cell[1] |= (packed >> 8) as u8;
+                *cell |= encode_pairs(idx, lut) & mask;
             }
             if any { dirty[col - lo] = 1; }
         }
@@ -348,16 +346,16 @@ impl Compositor {
         self.finish_pixels(item, item.msg.phase_limit.is_none());
     }
 
-    /// Emit one phase of every active item into `slot` (one pan-buffer
-    /// slot, already holding the zero-content template in the columns we
-    /// touch). Marks touched columns in `dirty_row`. Returns the items
+    /// Emit one phase of every active item into `frame` (a zeroed
+    /// [`FRAME_CELLS`] buffer in ordinary memory: the caller copies the
+    /// touched columns to the panel framebuffer, which is slow to read
+    /// back). Marks touched columns in `dirty_row`. Returns the items
     /// that just emitted their last phase.
     ///
     /// Items own disjoint pixels, so their 2-bit commands are OR-ed into
     /// shared cells without interfering. Big frames are split by panel
-    /// column across two threads (the rM2 has two cores); columns map to
-    /// disjoint lines of the slot.
-    pub fn render_frame(&mut self, slot: &mut [u8], dirty_row: &mut [u8], slot_phase: i32) -> Vec<Done> {
+    /// column across two threads (the rM2 has two cores).
+    pub fn render_frame(&mut self, frame: &mut [u16], dirty_row: &mut [u8], slot_phase: i32) -> Vec<Done> {
         let luts: Vec<[u8; 256]> = self.active.iter().map(|item| {
             let pt = &item.msg.waveform;
             let table: &[u16; 256] = pt.phase_byte_slice((item.phase >> 3) as usize)
@@ -369,15 +367,15 @@ impl Compositor {
         let items = &self.active[..];
         if work >= PARALLEL_STRIPS {
             let mid = SCREEN_WIDTH / 2;
-            let (slot_a, slot_b) = slot.split_at_mut((4 + mid) * PAN_LINE_SIZE);
+            let (frame_a, frame_b) = frame.split_at_mut(mid * FRAME_STRIPS);
             let (dirty_a, dirty_b) = dirty_row.split_at_mut(mid);
             let luts = &luts[..];
             std::thread::scope(|sc| {
-                sc.spawn(move || render_cols(items, luts, slot_b, dirty_b, mid, SCREEN_WIDTH));
-                render_cols(items, luts, slot_a, dirty_a, 0, mid);
+                sc.spawn(move || render_cols(items, luts, frame_b, dirty_b, mid, SCREEN_WIDTH));
+                render_cols(items, luts, frame_a, dirty_a, 0, mid);
             });
         } else {
-            render_cols(items, &luts, slot, dirty_row, 0, SCREEN_WIDTH);
+            render_cols(items, &luts, frame, dirty_row, 0, SCREEN_WIDTH);
         }
 
         for item in self.active.iter_mut() {
@@ -407,10 +405,9 @@ impl Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::PAN_BUFFER_SIZE;
     use crate::strip_encoder::encode_strip_scalar;
 
-    const SLOT: usize = PAN_BUFFER_SIZE * PAN_LINE_SIZE;
+    const SLOT: usize = FRAME_CELLS;
 
     /// Phase table where every (src != tgt) transition gets a nonzero
     /// 2-bit command that depends on the phase, and src == tgt gets 0.
@@ -447,14 +444,13 @@ mod tests {
 
     fn q(id: u64, m: UpdateMsg) -> Queued { Queued { id, submit_ns: 0, msg: m } }
 
-    fn cell(slot: &[u8], col: usize, row: usize) -> u16 {
-        let off = (4 + col) * PAN_LINE_SIZE + (26 + (row >> 3)) * 4;
-        slot[off] as u16 | (slot[off + 1] as u16) << 8
+    fn cell(slot: &[u16], col: usize, row: usize) -> u16 {
+        slot[col * FRAME_STRIPS + (row >> 3)]
     }
 
     /// Run frames until nothing is active; returns (frames, done list).
     fn run(c: &mut Compositor) -> (u32, Vec<Done>) {
-        let mut slot = alloc::vec![0u8; SLOT];
+        let mut slot = alloc::vec![0u16; SLOT];
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         let mut frames = 0;
         let mut all = c.admit_pending(0);
@@ -476,7 +472,7 @@ mod tests {
         c.enqueue(q(1, m));
         assert!(c.admit_pending(0).is_empty());
 
-        let mut slot = alloc::vec![0u8; SLOT];
+        let mut slot = alloc::vec![0u16; SLOT];
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         for phase in 0..10u32 {
             slot.fill(0);
@@ -513,7 +509,7 @@ mod tests {
         let mut c = Compositor::new();
         c.enqueue(q(1, msg(100, 4, 0, 8, 0, 20)));
         c.admit_pending(0);
-        let mut slot = alloc::vec![0u8; SLOT];
+        let mut slot = alloc::vec![0u16; SLOT];
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         for f in 0..5 { slot.fill(0); c.render_frame(&mut slot, &mut dirty, f); }
 
@@ -534,7 +530,7 @@ mod tests {
         let mut c = Compositor::new();
         c.enqueue(q(1, msg(100, 8, 0, 8, 0, 20)));
         c.admit_pending(0);
-        let mut slot = alloc::vec![0u8; SLOT];
+        let mut slot = alloc::vec![0u16; SLOT];
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         for f in 0..3 { slot.fill(0); c.render_frame(&mut slot, &mut dirty, f); }
 
@@ -632,7 +628,7 @@ mod tests {
         let wf = m.waveform.clone();
         c.enqueue(q(1, m));
         c.admit_pending(0);
-        let mut slot = alloc::vec![0u8; SLOT];
+        let mut slot = alloc::vec![0u16; SLOT];
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         for phase in 0..6u32 {
             slot.fill(0);
@@ -664,13 +660,13 @@ mod tests {
         let mut dirty = alloc::vec![0u8; SCREEN_WIDTH];
         for phase in 0..4u32 {
             // Single-thread reference of this phase, before it advances.
-            let mut want = alloc::vec![0u8; SLOT];
+            let mut want = alloc::vec![0u16; SLOT];
             let mut want_dirty = alloc::vec![0u8; SCREEN_WIDTH];
             let t: &[u16; 256] = c.active[0].msg.waveform.phase_byte_slice(0).try_into().unwrap();
             let lut = [build_phase_cmd_lut(t, phase)];
             render_cols(&c.active, &lut, &mut want, &mut want_dirty, 0, SCREEN_WIDTH);
 
-            let mut slot = alloc::vec![0u8; SLOT];
+            let mut slot = alloc::vec![0u16; SLOT];
             dirty.fill(0);
             c.render_frame(&mut slot, &mut dirty, phase as i32);
             assert!(slot == want, "phase {phase}: two-thread output differs");

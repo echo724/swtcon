@@ -9,8 +9,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use swtcon::compositor::{Compositor, PanelRect, Queued, UpdateMsg};
-use swtcon::constants::{PAN_BUFFER_SIZE, PAN_LINE_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
+use swtcon::compositor::{Compositor, PanelRect, Queued, UpdateMsg, FRAME_CELLS};
+use swtcon::constants::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use swtcon::waveform::PhaseTable;
 
 fn table(phases: u32) -> Arc<PhaseTable> {
@@ -41,7 +41,7 @@ fn run(name: &str, rect: PanelRect, buffer: Vec<u8>) {
     c.admit_pending(0);
     let admit = t0.elapsed();
 
-    let mut slot = vec![0u8; PAN_BUFFER_SIZE * PAN_LINE_SIZE];
+    let mut slot = vec![0u16; FRAME_CELLS];
     let mut dirty = vec![0u8; SCREEN_WIDTH];
     let t0 = Instant::now();
     for p in 0..phases {

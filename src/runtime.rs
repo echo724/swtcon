@@ -35,7 +35,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::compositor::{Compositor, Done, Queued};
+use crate::compositor::{Compositor, Done, Queued, FRAME_CELLS, FRAME_STRIPS};
 pub use crate::compositor::{PanelRect, UpdateMsg};
 use crate::constants::{PAN_BUFFER_SIZE, PAN_BUFFERS_COUNT, PAN_LINE_SIZE, SCREEN_WIDTH};
 // PAN_BUFFER_SIZE is referenced only from tests today.
@@ -71,11 +71,20 @@ pub struct Options {
     /// Run both threads under `SCHED_FIFO` (needs root; silently stays
     /// on the normal scheduler if refused).
     pub realtime: bool,
+    /// Build each frame as late as possible: when a frame is already
+    /// queued, wait until shortly before the panel needs the next one,
+    /// so input that arrives in the meantime still gets in. Only makes
+    /// sense with `realtime`, which keeps the wake-up on time.
+    pub late_build: bool,
 }
 
 impl Default for Options {
-    fn default() -> Self { Self { max_ring_gap: 3, realtime: false } }
+    fn default() -> Self { Self { max_ring_gap: 3, realtime: false, late_build: false } }
 }
+
+/// Frame period of the rM2 panel as measured on a device (22 DU phases
+/// in 250 ms). Used until the runtime has measured it itself.
+const DEFAULT_FRAME_NS: u64 = 11_900_000;
 
 /// Where the time of one finished update went. Durations are measured
 /// from `submit`.
@@ -177,6 +186,11 @@ pub struct SharedState {
 
     // ---- Timing ----
     /// Set by the generator with each frame: more frames will follow.
+    late_build: AtomicBool,
+    /// When the last pan ioctl returned (ns since `epoch`), and the
+    /// measured time between two back-to-back pans.
+    last_pan_ns: AtomicU64,
+    frame_ns: AtomicU64,
     more_frames: AtomicBool,
     /// Times vsync ran out of frames while updates were still in flight
     /// (the generator was late). Each one pauses every waveform for at
@@ -221,6 +235,9 @@ impl SharedState {
             vsync_lock: Mutex::new(()),
             dirty_columns:   UnsafeStorage::new(dirty_len),
             zero_content_line,
+            late_build: AtomicBool::new(opts.late_build),
+            last_pan_ns: AtomicU64::new(0),
+            frame_ns: AtomicU64::new(DEFAULT_FRAME_NS),
             more_frames: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -274,9 +291,21 @@ impl SharedState {
         self.notify_vsync();
     }
 
-    fn record_pan(&self, phase: i32) {
+    /// `continuous`: the previous pan was the frame right before this
+    /// one, so the gap between them is one frame period.
+    fn record_pan(&self, phase: i32, continuous: bool) {
+        let now = self.now_ns();
+        let prev = self.last_pan_ns.swap(now, Ordering::SeqCst);
+        if continuous && prev != 0 {
+            let dt = now - prev;
+            // Ignore outliers (a pan that returned late or early).
+            if (DEFAULT_FRAME_NS * 3 / 4..DEFAULT_FRAME_NS * 5 / 4).contains(&dt) {
+                let old = self.frame_ns.load(Ordering::Relaxed);
+                self.frame_ns.store((old * 7 + dt) / 8, Ordering::Relaxed);
+            }
+        }
         let (tag, ns) = &self.pan_done[phase as usize % PAN_LOG];
-        ns.store(self.now_ns(), Ordering::SeqCst);
+        ns.store(now, Ordering::SeqCst);
         tag.store(phase, Ordering::SeqCst);
     }
 
@@ -352,6 +381,12 @@ pub fn spawn_generator(
 
 fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
     let mut comp = Compositor::new();
+    // Frames are composed here, in ordinary memory, and the touched
+    // columns copied out: the panel framebuffer is very slow to read.
+    let mut frame = vec![0u16; FRAME_CELLS];
+    let mut dirty = vec![0u8; SCREEN_WIDTH];
+    // Recent cost of building one frame, for `late_build`.
+    let mut build_ns: u64 = 0;
     loop {
         // Sleep until there is something to take in or something in
         // flight. Predicates are checked under `gen_lock`, which every
@@ -375,7 +410,11 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         if !wait_for_ring_room(&state) {
             return;
         }
+        if state.late_build.load(Ordering::Relaxed) && !wait_until_needed(&state, build_ns) {
+            return;
+        }
 
+        let t0 = state.now_ns();
         {
             let mut q = state.msg_queue.lock().unwrap();
             while let Some(m) = q.pop_front() {
@@ -398,23 +437,84 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         let slot_pan_phase = state.last_pan_phase.load(Ordering::SeqCst);
         let slot_idx = norm_phase(slot_pan_phase);
 
+        let done = comp.render_frame(&mut frame, &mut dirty, slot_pan_phase);
+
         // SAFETY: the ring invariant gives the generator exclusive use
         // of this slot (and its dirty row) until `last_pan_phase` is
         // bumped below: vsync only touches phases below `last`, and with
         // `max_ring_gap <= RING_GAP_LIMIT` the phase that last used this
         // slot (`last - 16`) was panned and cleared long ago.
-        let slot = unsafe {
-            core::slice::from_raw_parts_mut(fb.slot_ptr(slot_idx).as_ptr(), fb.slot_size())
-        };
-        let dirty_row = unsafe {
+        let slot_dirty = unsafe {
             state.dirty_columns.slice_mut(slot_idx as usize * SCREEN_WIDTH, SCREEN_WIDTH)
         };
-        let done = comp.render_frame(slot, dirty_row, slot_pan_phase);
+        unsafe {
+            write_frame(fb.slot_ptr(slot_idx).as_ptr(), &mut frame, &mut dirty, slot_dirty);
+        }
 
         state.more_frames.store(comp.has_active(), Ordering::SeqCst);
         state.last_pan_phase.store(slot_pan_phase + 1, Ordering::SeqCst);
         state.notify_vsync();
         state.record_done(done);
+
+        let dt = state.now_ns() - t0;
+        build_ns = if dt > build_ns { dt } else { (build_ns * 3 + dt) / 4 };
+    }
+}
+
+/// Copy the touched columns of `frame` into a pan-buffer slot and reset
+/// them in `frame`. Only writes to the slot: each cell's low 16 bits
+/// (little-endian) take the drive word; the high 16 are static panel
+/// control flags and stay as the slot template has them. A touched
+/// column is written whole — the template's drive words are zero.
+///
+/// # Safety
+/// `slot` must point to a pan-buffer slot the caller owns exclusively.
+unsafe fn write_frame(slot: *mut u8, frame: &mut [u16], dirty: &mut [u8], slot_dirty: &mut [u8]) {
+    for col in 0..SCREEN_WIDTH {
+        if dirty[col] == 0 { continue; }
+        dirty[col] = 0;
+        slot_dirty[col] = 1;
+        let cells = &mut frame[col * FRAME_STRIPS..(col + 1) * FRAME_STRIPS];
+        // Cell 26 is the first content cell of a line; lines 0..4 are
+        // preamble. Cells are 4 bytes, so the u16 writes are aligned.
+        let line = unsafe { slot.add((4 + col) * PAN_LINE_SIZE + 26 * 4) };
+        for (s, cell) in cells.iter_mut().enumerate() {
+            unsafe { (line.add(s * 4) as *mut u16).write_volatile(cell.to_le()); }
+            *cell = 0;
+        }
+    }
+}
+
+/// `late_build`: if frames are already queued for the panel, sleep until
+/// just before the next one is needed. Returns `false` on shutdown.
+///
+/// With `q` frames queued and vsync blocked in the pan of the first of
+/// them since `last_pan`, the frame we are about to build is picked up
+/// at about `last_pan + q * period`. We aim to finish a little before
+/// that.
+fn wait_until_needed(state: &SharedState, build_ns: u64) -> bool {
+    // Margin for the wake-up and for the build itself taking longer
+    // than last time. Missing the deadline costs a whole idle frame, so
+    // this is generous.
+    let budget = 2_500_000 + build_ns * 2;
+    let mut g = state.gen_lock.lock().unwrap();
+    loop {
+        if state.generator_shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let queued = state.last_pan_phase.load(Ordering::SeqCst)
+            - state.current_pan_phase.load(Ordering::SeqCst);
+        if queued <= 0 {
+            return true; // panel is waiting for us
+        }
+        let period = state.frame_ns.load(Ordering::Relaxed);
+        let needed_at = state.last_pan_ns.load(Ordering::SeqCst) + queued as u64 * period;
+        let now = state.now_ns();
+        if now + budget >= needed_at {
+            return true;
+        }
+        let sleep = Duration::from_nanos(needed_at - budget - now);
+        g = state.gen_cond.wait_timeout(g, sleep).unwrap().0;
     }
 }
 
@@ -458,13 +558,13 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
     loop {
         // Drain produced slots: chase last_pan_phase.
         while state.current_pan_phase.load(Ordering::SeqCst)
-            != state.last_pan_phase.load(Ordering::SeqCst)
+            < state.last_pan_phase.load(Ordering::SeqCst)
         {
             let cur = state.current_pan_phase.load(Ordering::SeqCst);
-            let _ = fb.pan(norm_phase(cur));
-            state.record_pan(cur);
-
             let prev = state.previous_pan_phase.load(Ordering::SeqCst);
+            let _ = fb.pan(norm_phase(cur));
+            state.record_pan(cur, prev == cur - 1);
+
             state.previous_pan_phase.store(cur, Ordering::SeqCst);
             state.current_pan_phase.store(cur + 1, Ordering::SeqCst);
 
@@ -530,19 +630,18 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
             && !state.vsync_clear_request.load(Ordering::SeqCst)
         {
             if fb.unblank(norm_phase(cur)).is_ok() {
-                state.record_pan(cur);
+                state.record_pan(cur, false);
                 state.is_blanked.store(false, Ordering::SeqCst);
                 state.previous_pan_phase.store(cur, Ordering::SeqCst);
                 state.current_pan_phase.store(cur + 1, Ordering::SeqCst);
+                // As upstream: park on the idle slot right after an
+                // unblank, before the drain advances through the frames.
+                let _ = fb.pan(IDLE_SLOT);
             }
         }
-
-        // Always pan to IDLE_SLOT after wake (regardless of whether
-        // unblank fired). Keeps the panel parked on a known no-drive
-        // slot before the next drain advances through encoded phases.
-        if !state.is_blanked.load(Ordering::SeqCst) {
-            let _ = fb.pan(IDLE_SLOT);
-        }
+        // Upstream also re-panned to the idle slot on every other wake.
+        // The panel is already parked there (see the end of the drain
+        // above), so that only delayed the first frame by a period.
 
         // INIT clear path: handled synchronously by `Swtcon::open` before
         // the runtime spawns; the request flag is only consumed here for
@@ -737,25 +836,9 @@ mod tests {
                                                   PAN_BUFFER_SIZE * PAN_LINE_SIZE);
         let rt = Runtime::new(fb.clone());
 
-        // Spawn a "fake vsync consumer" that just bumps current_pan_phase
-        // whenever generator advances last_pan_phase. Without it, the
-        // generator's back-pressure would block after MAX_RING_GAP slots.
-        let state2 = rt.state.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let consumer = thread::spawn(move || {
-            while !stop2.load(Ordering::SeqCst) {
-                let last = state2.last_pan_phase.load(Ordering::SeqCst);
-                let cur  = state2.current_pan_phase.load(Ordering::SeqCst);
-                if cur < last {
-                    state2.current_pan_phase.store(cur + 1, Ordering::SeqCst);
-                    state2.notify_generator();
-                } else {
-                    thread::sleep(Duration::from_micros(50));
-                }
-            }
-        });
-
+        // The runtime's own vsync thread consumes the frames. Upstream ran
+        // a second fake consumer in these tests; it raced the real one and
+        // could push current_pan_phase past last_pan_phase.
         let phases = 25;
         rt.submit(tiny_msg(phases));
 
@@ -766,9 +849,6 @@ mod tests {
             rt.state.last_pan_phase.load(Ordering::SeqCst));
 
         assert_eq!(rt.state.last_pan_phase.load(Ordering::SeqCst), phases as i32);
-
-        stop.store(true, Ordering::SeqCst);
-        consumer.join().unwrap();
     }
 
     #[test]
@@ -776,22 +856,6 @@ mod tests {
         let fb: Arc<dyn FbStorage> = MockFb::new(PAN_BUFFERS_COUNT as u32 + 1,
                                                   PAN_BUFFER_SIZE * PAN_LINE_SIZE);
         let rt = Runtime::new(fb.clone());
-
-        let state2 = rt.state.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let consumer = thread::spawn(move || {
-            while !stop2.load(Ordering::SeqCst) {
-                let last = state2.last_pan_phase.load(Ordering::SeqCst);
-                let cur  = state2.current_pan_phase.load(Ordering::SeqCst);
-                if cur < last {
-                    state2.current_pan_phase.store(cur + 1, Ordering::SeqCst);
-                    state2.notify_generator();
-                } else {
-                    thread::sleep(Duration::from_micros(50));
-                }
-            }
-        });
 
         let phases_each = 8;
         let n_msgs = 50;
@@ -806,9 +870,6 @@ mod tests {
 
         let total = phases_each as i32 * n_msgs as i32;
         assert_eq!(rt.state.last_pan_phase.load(Ordering::SeqCst), total);
-
-        stop.store(true, Ordering::SeqCst);
-        consumer.join().unwrap();
     }
 
     #[test]
@@ -852,22 +913,6 @@ mod tests {
                                                   PAN_BUFFER_SIZE * PAN_LINE_SIZE);
         let rt = Runtime::new(fb.clone());
 
-        let state2 = rt.state.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let consumer = thread::spawn(move || {
-            while !stop2.load(Ordering::SeqCst) {
-                let last = state2.last_pan_phase.load(Ordering::SeqCst);
-                let cur  = state2.current_pan_phase.load(Ordering::SeqCst);
-                if cur < last {
-                    state2.current_pan_phase.store(cur + 1, Ordering::SeqCst);
-                    state2.notify_generator();
-                } else {
-                    thread::sleep(Duration::from_micros(20));
-                }
-            }
-        });
-
         // 4 producers, each toggling its own column 25 times. Within a
         // producer the updates conflict (serial); across producers they
         // are disjoint (concurrent).
@@ -898,8 +943,6 @@ mod tests {
         assert!(last >= (per_producer * 8) as i32 && last <= serial, "last={last}");
         assert_eq!(rt.state.take_timings().len(), n_producers * per_producer);
 
-        stop.store(true, Ordering::SeqCst);
-        consumer.join().unwrap();
     }
 
     #[test]
@@ -939,9 +982,60 @@ mod tests {
 
     #[test]
     fn ring_gap_is_clamped() {
-        let s = SharedState::with_options(Options { max_ring_gap: 99, realtime: false });
+        let s = SharedState::with_options(Options { max_ring_gap: 99, ..Options::default() });
         assert_eq!(s.max_ring_gap.load(Ordering::SeqCst), RING_GAP_LIMIT);
         s.set_max_ring_gap(0);
         assert_eq!(s.max_ring_gap.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn write_frame_touches_only_drive_words_of_dirty_columns() {
+        let mut slot = vec![0u8; PAN_BUFFER_SIZE * PAN_LINE_SIZE];
+        fill_pan_buffer(&mut slot, 0);
+        let template = slot.clone();
+
+        let mut frame = vec![0u16; FRAME_CELLS];
+        let mut dirty = vec![0u8; SCREEN_WIDTH];
+        let mut slot_dirty = vec![0u8; SCREEN_WIDTH];
+        frame[700 * FRAME_STRIPS + 5] = 0xBEEF;
+        frame[700 * FRAME_STRIPS + 233] = 0x1234;
+        dirty[700] = 1;
+        frame[9 * FRAME_STRIPS] = 0xFFFF; // column not marked dirty: must not be written
+
+        unsafe { write_frame(slot.as_mut_ptr(), &mut frame, &mut dirty, &mut slot_dirty); }
+
+        let at = |col: usize, strip: usize| (4 + col) * PAN_LINE_SIZE + (26 + strip) * 4;
+        let word = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        assert_eq!(word(&slot, at(700, 5)), 0xBEEF);
+        assert_eq!(word(&slot, at(700, 233)), 0x1234);
+        // High halves (panel control flags) are untouched.
+        assert_eq!(word(&slot, at(700, 5) + 2), word(&template, at(700, 5) + 2));
+        // Everything outside column 700's drive words is untouched.
+        let mut expect = template.clone();
+        expect[at(700, 5)..at(700, 5) + 2].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        expect[at(700, 233)..at(700, 233) + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert!(slot == expect);
+        // Frame column reset, flags handed over.
+        assert!(frame[700 * FRAME_STRIPS..701 * FRAME_STRIPS].iter().all(|&c| c == 0));
+        assert_eq!(frame[9 * FRAME_STRIPS], 0xFFFF);
+        assert_eq!((dirty[700], slot_dirty[700], slot_dirty[9]), (0, 1, 0));
+    }
+
+    #[test]
+    fn late_build_still_drains_and_orders_pans() {
+        let fb: Arc<dyn FbStorage> = MockFb::new(PAN_BUFFERS_COUNT as u32 + 1,
+                                                  PAN_BUFFER_SIZE * PAN_LINE_SIZE);
+        let rt = Runtime::with_options(fb, Options { late_build: true, ..Options::default() });
+        for i in 0..5 {
+            rt.submit(strip_msg(100 + 10 * i, 0, 6));
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert!(rt.flush(Duration::from_secs(5)));
+        let t = rt.state.take_timings();
+        assert_eq!(t.len(), 5);
+        for x in &t {
+            assert_eq!(x.phases, 6);
+            assert!(x.first_pan.unwrap() <= x.last_pan.unwrap());
+        }
     }
 }

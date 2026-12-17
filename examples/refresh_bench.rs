@@ -4,7 +4,7 @@
 //! Run on device (stock UI stopped; it owns /dev/fb0):
 //!     scp refresh_bench root@remarkable:/home/root/
 //!     systemctl stop xochitl
-//!     /home/root/refresh_bench /var/lib/uboot/<panel>.wbf [--gap N] [--realtime]
+//!     /home/root/refresh_bench /var/lib/uboot/<panel>.wbf [--gap N] [--realtime] [--late]
 //!     systemctl start xochitl
 //!
 //! Columns: `admit` = submit -> generator took it in; `first` = submit ->
@@ -97,10 +97,11 @@ fn main() {
         match a.as_str() {
             "--gap" => opts.max_ring_gap = args.next().and_then(|v| v.parse().ok()).expect("--gap N"),
             "--realtime" => opts.realtime = true,
+            "--late" => opts.late_build = true,
             _ => path = Some(PathBuf::from(a)),
         }
     }
-    let path = path.expect("usage: refresh_bench <wbf> [--gap N] [--realtime]");
+    let path = path.expect("usage: refresh_bench <wbf> [--gap N] [--realtime] [--late]");
     println!("options: {opts:?}");
 
     let t0 = Instant::now();
