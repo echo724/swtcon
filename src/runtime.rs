@@ -312,7 +312,9 @@ fn norm_phase(phase: i32) -> u32 { (phase & 0xf) as u32 }
 fn set_realtime(priority: i32) {
     #[cfg(target_os = "linux")]
     unsafe {
-        let param = libc::sched_param { sched_priority: priority };
+        // Zeroed then set: musl's `sched_param` has extra fields.
+        let mut param: libc::sched_param = core::mem::zeroed();
+        param.sched_priority = priority;
         if libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) != 0 {
             log::warn!("swtcon: SCHED_FIFO refused; staying on the normal scheduler");
         }
