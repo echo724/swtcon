@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::constants::{PAN_BUFFER_SIZE, PAN_BUFFERS_COUNT, PAN_LINE_SIZE, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::fb::{FbError, FbStorage, Framebuffer, fill_pan_buffer};
-use crate::runtime::{PanelRect, Runtime, UpdateMsg};
+use crate::runtime::{Options, PanelRect, Runtime, UpdateMsg, UpdateTiming};
 use crate::waveform::{InitPhases, WaveformPack, standard_xochitl_modes};
 use crate::wbf::{Wbf, WbfError};
 
@@ -126,6 +126,12 @@ impl Swtcon {
     /// the temperature index; falls back to index 7 (~24 °C, room temp)
     /// if the sensor isn't present or can't be read.
     pub fn open(fb_path: &Path, wbf_path: &Path) -> Result<Self, Error> {
+        Self::open_with(fb_path, wbf_path, Options::default())
+    }
+
+    /// [`open`](Self::open) with explicit runtime [`Options`] (ring
+    /// depth, realtime scheduling).
+    pub fn open_with(fb_path: &Path, wbf_path: &Path, opts: Options) -> Result<Self, Error> {
         let fb = Arc::new(Framebuffer::open(fb_path, PAN_BUFFERS_COUNT as u32)?);
 
         let wbf_bytes = std::fs::read(wbf_path)?;
@@ -135,7 +141,7 @@ impl Swtcon {
         let temp_idx = pick_temp_idx(&waveforms.temp_ranges);
         run_init_clear(&fb, &waveforms.init[temp_idx])?;
 
-        let runtime = Runtime::new(fb as Arc<dyn FbStorage>);
+        let runtime = Runtime::with_options(fb as Arc<dyn FbStorage>, opts);
 
         Ok(Self { runtime, waveforms, current_temp: AtomicI32::new(temp_idx as i32) })
     }
@@ -198,8 +204,16 @@ impl Swtcon {
         if self.runtime.flush(timeout) { Ok(()) } else { Err(Error::FlushTimeout) }
     }
 
-    /// Number of msgs queued but not yet drained by the generator.
+    /// Number of updates submitted but not yet fully encoded.
     pub fn pending(&self) -> usize { self.runtime.state.pending_count() }
+
+    /// Frames the generator may queue ahead of the panel (1..=12).
+    /// Lower = lower latency for the next update.
+    pub fn set_max_ring_gap(&self, gap: i32) { self.runtime.state.set_max_ring_gap(gap) }
+
+    /// Drain per-update timing records (submit -> admitted -> first/last
+    /// frame handed to the panel). Call after [`flush`](Self::flush).
+    pub fn take_timings(&self) -> Vec<UpdateTiming> { self.runtime.state.take_timings() }
 
     /// Direct access to the loaded waveform pack — useful for diagnostics
     /// or for callers that want phase counts at a given temperature.

@@ -21,6 +21,7 @@
 #![cfg_attr(all(target_arch = "arm", target_feature = "neon"),
             feature(stdarch_arm_neon_intrinsics))]
 
+pub mod compositor;
 pub mod constants;
 pub mod fb;
 pub mod runtime;
@@ -30,4 +31,5 @@ pub mod waveform;
 pub mod wbf;
 
 // Re-export the public API at the crate root for convenience.
+pub use crate::runtime::{Options, UpdateTiming};
 pub use crate::swtcon::{Error, Mode, Rect, Swtcon};
