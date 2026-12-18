@@ -284,6 +284,7 @@ impl Swtcon {
     /// Drain per-update timing records (submit -> admitted -> first/last
     /// frame handed to the panel). Call after [`flush`](Self::flush).
     pub fn take_timings(&self) -> Vec<UpdateTiming> { self.runtime.state.take_timings() }
+    pub fn take_frame_stats(&self) -> crate::runtime::FrameStats { self.runtime.state.take_frame_stats() }
 
     /// Direct access to the loaded waveform pack — useful for diagnostics
     /// or for callers that want phase counts at a given temperature.

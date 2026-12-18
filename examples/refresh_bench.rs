@@ -61,6 +61,7 @@ fn single(name: &str, sw: &Swtcon, white: &[u16], image: &[u16], mode: Mode, rec
     }
     summarize(name, &all, wall / n as u32);
     println!("    underruns so far: {}", sw.underruns());
+    print_stats(sw);
 }
 
 /// A diagonal "pen stroke": one 16x16 black dab every `interval`, each
@@ -87,6 +88,7 @@ fn pen(name: &str, sw: &Swtcon, white: &[u16], interval: Duration) {
     let _ = sw.flush(Duration::from_secs(60));
     summarize(name, &sw.take_timings(), t0.elapsed());
     println!("    underruns so far: {}", sw.underruns());
+    print_stats(sw);
 }
 
 fn main() {
@@ -135,4 +137,13 @@ fn main() {
     let _ = sw.flush(Duration::from_secs(60));
     println!("temperature at end: {:?}", sw.temperature());
     println!("done");
+}
+
+fn print_stats(sw: &Swtcon) {
+    let s = sw.take_frame_stats();
+    let per = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e6 };
+    println!("    per frame ms: admit {:.2} render {:.2} write {:.2} ({} frames) | pan {:.2} x{} | idle pan {:.2} x{} | clear {:.2} x{}",
+        per(s.admit_ns, s.frames), per(s.render_ns, s.frames), per(s.write_ns, s.frames), s.frames,
+        per(s.pan_ns, s.pans), s.pans, per(s.idle_pan_ns, s.idle_pans), s.idle_pans,
+        per(s.clear_ns, s.clears), s.clears);
 }

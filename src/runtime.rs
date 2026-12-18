@@ -196,6 +196,8 @@ pub struct SharedState {
     /// (the generator was late). Each one pauses every waveform for at
     /// least a frame.
     pub underruns: AtomicU64,
+    /// Where frame time goes: accumulated ns and counts, see [`FrameStats`].
+    pub stats: [AtomicU64; 12],
     epoch: Instant,
     /// `pan_done_ns[phase % PAN_LOG]`: when the pan ioctl for that pan
     /// phase returned (ns since `epoch`), tagged with the phase so a
@@ -240,6 +242,7 @@ impl SharedState {
             frame_ns: AtomicU64::new(DEFAULT_FRAME_NS),
             more_frames: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
+            stats: Default::default(),
             epoch: Instant::now(),
             pan_done: (0..PAN_LOG).map(|_| (AtomicI32::new(-1), AtomicU64::new(0))).collect(),
             traces: Mutex::new(VecDeque::new()),
@@ -326,6 +329,21 @@ impl SharedState {
 
     /// Drain the timing records of finished updates. Call after
     /// `flush` so the pan timestamps of the last frames are in.
+    fn stat(&self, i: usize, since_ns: u64) {
+        self.stats[i].fetch_add(self.now_ns() - since_ns, Ordering::Relaxed);
+        self.stats[i + 1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Accumulated per-step costs since the last call (resets them).
+    pub fn take_frame_stats(&self) -> FrameStats {
+        let v: Vec<u64> = self.stats.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+        FrameStats {
+            admit_ns: v[0], render_ns: v[2], write_ns: v[4], frames: v[5],
+            pan_ns: v[6], pans: v[7], idle_pan_ns: v[8], idle_pans: v[9],
+            clear_ns: v[10], clears: v[11],
+        }
+    }
+
     pub fn take_timings(&self) -> Vec<UpdateTiming> {
         let done: Vec<Done> = self.traces.lock().unwrap().drain(..).collect();
         done.into_iter().map(|d| {
@@ -379,6 +397,16 @@ pub fn spawn_generator(
         .expect("spawn generator")
 }
 
+/// Accumulated cost of each step of the frame pipeline (ns totals and
+/// how many times each ran). `frames` counts frames built and written.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameStats {
+    pub admit_ns: u64, pub render_ns: u64, pub write_ns: u64, pub frames: u64,
+    pub pan_ns: u64, pub pans: u64,
+    pub idle_pan_ns: u64, pub idle_pans: u64,
+    pub clear_ns: u64, pub clears: u64,
+}
+
 fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
     let mut comp = Compositor::new();
     // Frames are composed here, in ordinary memory, and the touched
@@ -422,6 +450,7 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
             }
         }
         state.record_done(comp.admit_pending(state.now_ns()));
+        state.stat(0, t0);
         if !comp.has_active() {
             continue;
         }
@@ -437,7 +466,10 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         let slot_pan_phase = state.last_pan_phase.load(Ordering::SeqCst);
         let slot_idx = norm_phase(slot_pan_phase);
 
+        let t1 = state.now_ns();
         let done = comp.render_frame(&mut frame, &mut dirty, slot_pan_phase);
+        state.stat(2, t1);
+        let t2 = state.now_ns();
 
         // SAFETY: the ring invariant gives the generator exclusive use
         // of this slot (and its dirty row) until `last_pan_phase` is
@@ -450,6 +482,7 @@ fn generator_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         unsafe {
             write_frame(fb.slot_ptr(slot_idx).as_ptr(), &mut frame, &mut dirty, slot_dirty);
         }
+        state.stat(4, t2);
 
         state.more_frames.store(comp.has_active(), Ordering::SeqCst);
         state.last_pan_phase.store(slot_pan_phase + 1, Ordering::SeqCst);
@@ -562,7 +595,9 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
         {
             let cur = state.current_pan_phase.load(Ordering::SeqCst);
             let prev = state.previous_pan_phase.load(Ordering::SeqCst);
+            let t = state.now_ns();
             let _ = fb.pan(norm_phase(cur));
+            state.stat(6, t);
             state.record_pan(cur, prev == cur - 1);
 
             state.previous_pan_phase.store(cur, Ordering::SeqCst);
@@ -587,7 +622,9 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
 
         // Pan to idle slot if not blanked.
         if !state.is_blanked.load(Ordering::SeqCst) {
+            let t = state.now_ns();
             let _ = fb.pan(IDLE_SLOT);
+            state.stat(8, t);
         }
 
         // Final dirty-clear of previous slot.
@@ -636,7 +673,9 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
                 state.current_pan_phase.store(cur + 1, Ordering::SeqCst);
                 // As upstream: park on the idle slot right after an
                 // unblank, before the drain advances through the frames.
+                let t = state.now_ns();
                 let _ = fb.pan(IDLE_SLOT);
+                state.stat(8, t);
             }
         }
         // Upstream also re-panned to the idle slot on every other wake.
@@ -656,6 +695,7 @@ fn vsync_main(state: Arc<SharedState>, fb: Arc<dyn FbStorage>) {
 /// control flags in the high 16 bits of each cell.
 fn clear_dirty_buffer(state: &SharedState, fb: &dyn FbStorage, pan: i32) {
     let phase = norm_phase(pan);
+    let t_clear = state.now_ns();
 
     // SAFETY: this slot is owned by vsync (generator can't touch it
     // until generator's slot ring wraps back around — back-pressure
@@ -681,6 +721,7 @@ fn clear_dirty_buffer(state: &SharedState, fb: &dyn FbStorage, pan: i32) {
     }
 
     dirty_row.fill(0);
+    state.stat(10, t_clear);
 }
 
 // ---------------------------------------------------------------------
